@@ -134,6 +134,93 @@ func TestMembershipChanges(t *testing.T) {
 	check(restarted)
 }
 
+func acquire(t *testing.T, p *placement.Picker, track string) (proc.Member, func()) {
+	t.Helper()
+	got, done, err := p.Acquire(track)
+	if err != nil || done == nil {
+		t.Fatalf("Acquire(%q): err = %v, done nil = %t", track, err, done == nil)
+	}
+	t.Cleanup(done)
+	return got, done
+}
+
+func TestAcquireRoundRobin(t *testing.T) {
+	members := []proc.Member{billing("a", "stable", "a"), billing("b", "stable", "a")}
+	p := placement.New(func() []proc.Member { return members }, "billing", "a", placement.RoundRobin())
+	first, done := acquire(t, p, "stable")
+	done()
+	second, err := p.Pick("stable")
+	if err != nil || first.Name != "a" || second.Name != "b" {
+		t.Fatalf("Acquire then Pick = %q, %q, %v; want a then b", first.Name, second.Name, err)
+	}
+}
+
+func TestPowerOfTwoEligibility(t *testing.T) {
+	local := billing("local", "canary", "a")
+	stable := billing("stable", "stable", "a")
+	remote := billing("remote", "canary", "b")
+	members := []proc.Member{local, stable, remote}
+	p := placement.New(func() []proc.Member { return members }, "billing", "a", placement.PowerOfTwo())
+
+	// A busy local canary still wins over an idle remote or another track.
+	for range 2 {
+		if got, _ := acquire(t, p, "canary"); got.Name != "local" {
+			t.Fatalf("Acquire(canary) = %q, want local", got.Name)
+		}
+	}
+	draining := billing("local", "canary", "a")
+	draining.Metadata["draining"] = "true"
+	members = []proc.Member{draining, stable, remote}
+	if got, _ := acquire(t, p, "canary"); got.Name != "remote" {
+		t.Fatalf("while draining: got %q, want remote", got.Name)
+	}
+	members = []proc.Member{draining, stable}
+	if got, done, err := p.Acquire("canary"); !errors.Is(err, placement.ErrNoTarget) || done != nil || got.Name != "" {
+		t.Fatalf("no canary: got %q, done nil = %t, err = %v; want no target", got.Name, done == nil, err)
+	}
+}
+
+func TestPowerOfTwoLoad(t *testing.T) {
+	members := []proc.Member{billing("a", "stable", "a"), billing("b", "stable", "a")}
+	p := placement.New(func() []proc.Member { return members }, "billing", "a", placement.PowerOfTwo())
+	first, done := acquire(t, p, "stable")
+	second, _ := acquire(t, p, "stable")
+	if first.Name == second.Name {
+		t.Fatalf("both calls went to %q", first.Name)
+	}
+	done()
+
+	// Pick observes the outstanding call without adding one of its own.
+	for range 4 {
+		if got, err := p.Pick("stable"); err != nil || got.Name != first.Name {
+			t.Fatalf("Pick after release = %q, %v; want %q", got.Name, err, first.Name)
+		}
+	}
+}
+
+func TestPowerOfTwoRestart(t *testing.T) {
+	a := billing("a", "stable", "a")
+	a.Incarnation = 1
+	b := billing("b", "stable", "a")
+	members := []proc.Member{a}
+	p := placement.New(func() []proc.Member { return members }, "billing", "a", placement.PowerOfTwo())
+	acquire(t, p, "stable")
+	acquire(t, p, "stable")
+	members = []proc.Member{b}
+	acquire(t, p, "stable")
+
+	// The same incarnation returns with two outstanding calls; a new one has none.
+	members = []proc.Member{a, b}
+	if got, err := p.Pick("stable"); err != nil || got.Name != "b" {
+		t.Fatalf("before restart: got %v, %v; want b", got, err)
+	}
+	a.Incarnation++
+	members = []proc.Member{a, b}
+	if got, err := p.Pick("stable"); err != nil || got.Name != "a" || got.Incarnation != 2 {
+		t.Fatalf("after restart: got %v, %v; want a incarnation 2", got, err)
+	}
+}
+
 func TestConcurrentPick(t *testing.T) {
 	const picks = 100
 	local := []proc.Member{billing("a", "stable", "a"), billing("b", "stable", "a")}

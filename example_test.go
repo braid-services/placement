@@ -31,3 +31,29 @@ func Example() {
 	// stable billing-a
 	// canary billing-b
 }
+
+func ExamplePicker_Acquire() {
+	labels := map[string]string{"service": "billing", "track": "stable"}
+	members := []proc.Member{
+		{Name: "billing-1", Metadata: labels},
+		{Name: "billing-2", Metadata: labels},
+	}
+	picker := placement.New(func() []proc.Member { return members }, "billing", "", placement.PowerOfTwo())
+
+	first, done, err := picker.Acquire("stable")
+	if err != nil {
+		panic(err)
+	}
+	defer done()
+
+	// While the first call is outstanding, the other replica is less busy.
+	second, done, err := picker.Acquire("stable")
+	if err != nil {
+		panic(err)
+	}
+	defer done()
+
+	fmt.Println("different replicas:", first.Name != second.Name)
+	// Output:
+	// different replicas: true
+}

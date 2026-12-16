@@ -17,8 +17,44 @@ if err != nil {
 payments := proc.Named[*pb.Payment](target.Name, "payments")
 ```
 
-[Run the example](example_test.go) with `go test -run '^Example$' -v`.
-It uses an in-memory snapshot; no cluster, etcd or flag server is required.
+[Run the examples](example_test.go) with `go test -run '^Example' -v`.
+They use in-memory snapshots; no cluster, etcd or flag server is required.
+
+## Balancing calls
+
+The default, `placement.RoundRobin()`, rotates in snapshot order (node name
+for proc), independently per picker and track. Use `Pick` for one-way sends.
+With a changing pool, a member may repeat or be skipped.
+
+For overlapping calls, `placement.PowerOfTwo()` samples two distinct eligible
+replicas uniformly and picks the one with fewer outstanding calls. Ties are
+random. If only one replica qualifies, it wins regardless of load.
+
+```go
+// Share this picker across calls.
+billing := placement.New(node.Members, "billing", "eu-west-1a", placement.PowerOfTwo())
+
+pay := func(ctx context.Context, track string, req *pb.Payment) (*pb.Receipt, error) {
+    target, done, err := billing.Acquire(track)
+    if err != nil {
+        return nil, err
+    }
+    defer done()
+
+    payments := proc.Named[*pb.Payment](target.Name, "payments")
+    return payments.Call[*pb.Receipt](ctx, node, req)
+}
+```
+
+`Acquire` selects and counts the call in one step. Always run `done` when the
+call returns, including on error or cancellation. Repeated calls to `done`
+have no effect. `Pick` sees the counts but never adds to them. With round-robin,
+`Acquire` shares the same rotation as `Pick` and returns a no-op `done` on success.
+
+Load is local to this picker, keyed by node name and incarnation. It measures
+neither server health nor other clients' traffic. A replica that fails fast
+can look idle. If membership omits incarnations, a replacement with the same
+name inherits the old count until those calls finish.
 
 ## Membership contract
 
@@ -39,15 +75,14 @@ service=billing  track=canary  zone=eu-west-1b  version=2.1.0
 3. Prefer eligible members whose `zone` matches the caller's nonempty zone.
    Otherwise use **all** eligible members, including those with no zone.
    An empty caller zone disables the preference.
-4. Round-robin in snapshot order (node name for proc), independently per
-   picker and track. Reuse the picker. With a changing pool, a member may
-   repeat or be skipped; balance is not coordinated across callers.
+4. Apply the balancing policy within that set. Even a busy local canary
+   wins over an idle remote canary or a local stable node.
 
 For a nonempty service and track the picker scans one snapshot per call.
 It starts no watch, makes no network calls and does not probe or retry.
-A custom source must return consistently ordered, read-only snapshots and
-support concurrent calls. Do not edit the returned member's metadata:
-proc shares those maps.
+A custom source must support concurrent calls and return consistently ordered,
+read-only snapshots with one member per node name. Do not edit the returned
+member's metadata: proc shares those maps.
 
 Without configured membership, `node.Members()` is empty. A snapshot can
 be stale; selection guarantees neither readiness nor delivery. The caller
@@ -58,7 +93,7 @@ handles proc errors.
 - Choose a track once per operation, not a node or a fresh random percentage
   per call. For example, evaluate a rollout flag with a stable customer or
   tenant ID as its subject, then pass the resulting `"stable"` or `"canary"`
-  to `Pick`. Placement does not assign cohorts or promote releases.
+  to `Pick` or `Acquire`. Placement does not assign cohorts or promote releases.
 - Give stable and canary distinct node names. `proc.Named` addresses a name,
   not a particular incarnation. A newer incarnation with the same name fences
   the older one. Only mix compatible proc wire and application versions.

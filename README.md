@@ -101,3 +101,7 @@ handles proc errors.
   drain in-flight work, call `node.Stop`, then withdraw the registration.
   Withdrawing first can cut links. A draining label alone cannot prevent
   work from stale clients; enforce admission at the service too.
+
+## License
+
+MIT: see [LICENSE](LICENSE).

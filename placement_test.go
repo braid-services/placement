@@ -1,0 +1,181 @@
+package placement_test
+
+import (
+	"errors"
+	"maps"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"braid.services/placement"
+	"braid.services/proc"
+)
+
+func billing(name, track, zone string) proc.Member {
+	return proc.Member{Name: name, Metadata: map[string]string{
+		"service": "billing",
+		"track":   track,
+		"zone":    zone,
+	}}
+}
+
+func TestPick(t *testing.T) {
+	members := []proc.Member{
+		{Name: "accounts", Metadata: map[string]string{"service": "accounts", "track": "canary", "zone": "a"}},
+		billing("canary-b", "canary", "b"),
+		billing("canary-c", "canary", "c"),
+		billing("stable-a1", "stable", "a"),
+		billing("stable-a2", "stable", "a"),
+		billing("stable-b", "stable", "b"),
+		{Name: "unplaced", Metadata: map[string]string{"service": "billing", "track": "stable"}},
+	}
+	source := func() []proc.Member { return members }
+	p := placement.New(source, "billing", "a")
+	for _, tt := range []struct{ track, want string }{
+		{"stable", "stable-a1"},
+		{"canary", "canary-b"},
+		{"stable", "stable-a2"},
+		{"canary", "canary-c"},
+		{"stable", "stable-a1"},
+		{"canary", "canary-b"},
+	} {
+		got, err := p.Pick(tt.track)
+		if err != nil || got.Name != tt.want {
+			t.Fatalf("Pick(%q) = %q, %v; want %q", tt.track, got.Name, err, tt.want)
+		}
+	}
+
+	// Without a known local match, even a member with no zone participates.
+	for _, zone := range []string{"", "d"} {
+		p := placement.New(source, "billing", zone)
+		for _, want := range []string{"stable-a1", "stable-a2", "stable-b", "unplaced"} {
+			got, err := p.Pick("stable")
+			if err != nil || got.Name != want {
+				t.Fatalf("zone %q: Pick(stable) = %q, %v; want %q", zone, got.Name, err, want)
+			}
+		}
+	}
+}
+
+func TestNoMembership(t *testing.T) {
+	node, err := proc.NewNode(proc.Config{Name: "checkout"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := placement.New(node.Members, "billing", "a")
+	if _, err := p.Pick("stable"); !errors.Is(err, placement.ErrNoTarget) {
+		t.Errorf("Pick without membership: %v, want ErrNoTarget", err)
+	}
+	if err := node.Stop(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNoTarget(t *testing.T) {
+	members := []proc.Member{
+		{Name: "bare"},
+		{Name: "missing-service", Metadata: map[string]string{"track": "canary"}},
+		{Name: "missing-track", Metadata: map[string]string{"service": "billing"}},
+		billing("", "canary", "a"),
+		billing("stable", "stable", "a"),
+	}
+	source := func() []proc.Member { return members }
+	for _, tt := range []struct{ service, track string }{
+		{"billing", "canary"},
+		{"billing", ""},
+		{"", "canary"},
+		{"billing", "Stable"},
+		{"other", "stable"},
+	} {
+		p := placement.New(source, tt.service, "a")
+		if got, err := p.Pick(tt.track); !errors.Is(err, placement.ErrNoTarget) || got.Name != "" {
+			t.Errorf("service %q: Pick(%q) = %q, %v; want ErrNoTarget", tt.service, tt.track, got.Name, err)
+		}
+	}
+}
+
+func TestMembershipChanges(t *testing.T) {
+	local := billing("local", "canary", "a")
+	remote := billing("remote", "canary", "b")
+	members := []proc.Member{local, remote}
+	p := placement.New(func() []proc.Member { return members }, "billing", "a")
+
+	check := func(want proc.Member) {
+		t.Helper()
+		got, err := p.Pick("canary")
+		if err != nil || got.Name != want.Name || got.Incarnation != want.Incarnation || !maps.Equal(got.Metadata, want.Metadata) {
+			t.Fatalf("Pick(canary) = %v, %v; want %v", got, err, want)
+		}
+	}
+	check(local)
+	for _, label := range []struct{ key, value string }{
+		{"draining", "true"},
+		{"ready", "false"},
+		{"draining", "invalid"},
+		{"ready", "invalid"},
+	} {
+		excluded := billing("local", "canary", "a")
+		excluded.Metadata[label.key] = label.value
+		members = []proc.Member{excluded, remote}
+		check(remote)
+
+		members = []proc.Member{excluded}
+		if _, err := p.Pick("canary"); !errors.Is(err, placement.ErrNoTarget) {
+			t.Fatalf("only member has %s=%s: %v, want ErrNoTarget", label.key, label.value, err)
+		}
+	}
+
+	restarted := billing("local", "canary", "a")
+	restarted.Incarnation = 2
+	restarted.Metadata["version"] = "2.1.0"
+	restarted.Metadata["ready"] = "true"
+	restarted.Metadata["draining"] = "false"
+	members = []proc.Member{restarted, remote}
+	check(restarted)
+}
+
+func TestConcurrentPick(t *testing.T) {
+	const picks = 100
+	local := []proc.Member{billing("a", "stable", "a"), billing("b", "stable", "a")}
+	p := placement.New(func() []proc.Member { return local }, "billing", "a")
+	counts := concurrentPicks(t, p, picks)
+	if counts["a"] != picks/2 || counts["b"] != picks/2 {
+		t.Fatalf("fixed membership: %v, want an even split", counts)
+	}
+
+	// Every other snapshot loses both local nodes. The order in which
+	// concurrent picks advance the cursor is unspecified.
+	remote := []proc.Member{billing("c", "stable", "b")}
+	var calls atomic.Int64
+	p = placement.New(func() []proc.Member {
+		if calls.Add(1)%2 == 0 {
+			return remote
+		}
+		return local
+	}, "billing", "a")
+	counts = concurrentPicks(t, p, picks)
+	if counts["a"]+counts["b"] != picks/2 || counts["c"] != picks/2 || calls.Load() != picks {
+		t.Fatalf("changing membership: %v, %d snapshots; want half remote and one snapshot per pick", counts, calls.Load())
+	}
+}
+
+func concurrentPicks(t *testing.T, p *placement.Picker, n int) map[string]int {
+	t.Helper()
+	names := make([]string, n)
+	var wg sync.WaitGroup
+	for i := range names {
+		wg.Go(func() {
+			got, err := p.Pick("stable")
+			if err != nil {
+				t.Error(err)
+			}
+			names[i] = got.Name
+		})
+	}
+	wg.Wait()
+	counts := make(map[string]int)
+	for _, name := range names {
+		counts[name]++
+	}
+	return counts
+}

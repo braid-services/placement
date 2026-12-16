@@ -1,0 +1,5 @@
+*.test
+coverage.out
+go.work
+go.work.sum
+.pi/

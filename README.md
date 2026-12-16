@@ -1,0 +1,68 @@
+# braid.services/placement
+
+Pick a node for a stateless service from a [proc](https://braid.services/proc)
+node's local membership view. **Track is a requirement. Zone is a preference.**
+If the only canary is in another zone, it wins over a local stable node.
+If there is no eligible canary, the caller gets `placement.ErrNoTarget`.
+
+```go
+// Create once and share across requests. Pass the method, not a saved snapshot.
+billing := placement.New(node.Members, "billing", "eu-west-1a")
+
+// Once per order, after choosing a track for this customer:
+target, err := billing.Pick(track)
+if err != nil {
+    return err
+}
+payments := proc.Named[*pb.Payment](target.Name, "payments")
+```
+
+[Run the example](example_test.go) with `go test -run '^Example$' -v`.
+It uses an in-memory snapshot; no cluster, etcd or flag server is required.
+
+## Membership contract
+
+Publish string labels in `proc.Member.Metadata`, for example:
+
+```text
+service=billing  track=canary  zone=eu-west-1b  version=2.1.0
+```
+
+1. Only named members whose `service` and `track` match exactly are candidates.
+   Both labels and both inputs must be nonempty. There is no default track.
+   `version` is informational; placement does not check compatibility or
+   distinguish builds advertised on the same track.
+2. Publish `ready=false` during startup, then `ready=true` when the service
+   can accept work. Publish `draining=true` to stop new picks. Both labels
+   are optional. If present, only `ready=true` and `draining=false` permit
+   traffic. Malformed values exclude the member.
+3. Prefer eligible members whose `zone` matches the caller's nonempty zone.
+   Otherwise use **all** eligible members, including those with no zone.
+   An empty caller zone disables the preference.
+4. Round-robin in snapshot order (node name for proc), independently per
+   picker and track. Reuse the picker. With a changing pool, a member may
+   repeat or be skipped; balance is not coordinated across callers.
+
+For a nonempty service and track the picker scans one snapshot per call.
+It starts no watch, makes no network calls and does not probe or retry.
+A custom source must return consistently ordered, read-only snapshots and
+support concurrent calls. Do not edit the returned member's metadata:
+proc shares those maps.
+
+Without configured membership, `node.Members()` is empty. A snapshot can
+be stale; selection guarantees neither readiness nor delivery. The caller
+handles proc errors.
+
+## Rolling out a canary
+
+- Choose a track once per operation, not a node or a fresh random percentage
+  per call. For example, evaluate a rollout flag with a stable customer or
+  tenant ID as its subject, then pass the resulting `"stable"` or `"canary"`
+  to `Pick`. Placement does not assign cohorts or promote releases.
+- Give stable and canary distinct node names. `proc.Named` addresses a name,
+  not a particular incarnation. A newer incarnation with the same name fences
+  the older one. Only mix compatible proc wire and application versions.
+- To retire a node, stop routing new work, allow for membership propagation,
+  drain in-flight work, call `node.Stop`, then withdraw the registration.
+  Withdrawing first can cut links. A draining label alone cannot prevent
+  work from stale clients; enforce admission at the service too.

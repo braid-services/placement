@@ -2,6 +2,9 @@
 
 # placement
 
+[![CI](https://github.com/braid-services/placement/actions/workflows/ci.yml/badge.svg)](https://github.com/braid-services/placement/actions/workflows/ci.yml)
+[![Coverage: 100%](https://img.shields.io/badge/coverage-100%25-brightgreen)](https://github.com/braid-services/placement/actions/workflows/ci.yml)
+
 Choosing a replica for [braid.services/proc](https://github.com/braid-services/proc):
 a picker reads a node's members, keeps those that publish the service and
 the track asked for, prefers the caller's zone, and balances calls among
@@ -229,7 +232,8 @@ of two distinct replicas, takes the less loaded. Picks and
 acquires run concurrently under the race detector, and a cached picker
 is checked against a membership that changes while it scans. The
 [examples](example_test.go) run with `go test -run '^Example' -v`, with no
-cluster, etcd or flag server.
+cluster, etcd or flag server. CI runs the tests under the race detector,
+and fails below 100% coverage.
 
 ## Documentation
 

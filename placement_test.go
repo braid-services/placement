@@ -94,6 +94,62 @@ func TestNoTarget(t *testing.T) {
 	}
 }
 
+func TestFallback(t *testing.T) {
+	canary := billing("canary-b", "canary", "b")
+	members := []proc.Member{canary, billing("stable-a1", "stable", "a"), billing("stable-a2", "stable", "a")}
+	var snapshots int
+	p := placement.New(func() []proc.Member { snapshots++; return members }, "billing", "a")
+	pick := func(want string, tracks ...string) {
+		t.Helper()
+		before := snapshots
+		got, err := p.Pick(tracks[0], tracks[1:]...)
+		if err != nil || got.Name != want || snapshots != before+1 {
+			t.Fatalf("Pick(%q) = %q, %v, in %d snapshots; want %q in one", tracks, got.Name, err, snapshots-before, want)
+		}
+	}
+
+	// A remote canary wins over the local members of a later track.
+	pick("canary-b", "canary", "stable")
+	pick("canary-b", "beta", "canary", "stable")
+
+	// Tracks with nobody eligible are passed over, and so are empty ones.
+	// What falls back to stable shares its rotation.
+	draining := billing("canary-b", "canary", "b")
+	draining.Metadata["draining"] = "true"
+	for _, canary := range [][]proc.Member{{draining}, nil} {
+		members = append(canary, members[len(members)-2:]...)
+		pick("stable-a1", "canary", "stable")
+		pick("stable-a2", "stable")
+		pick("stable-a1", "", "beta", "stable", "canary")
+		pick("stable-a2", "canary", "stable", "stable")
+	}
+	// The member says which track was chosen.
+	if got, err := p.Pick("canary", "stable"); err != nil || got.Metadata["track"] != "stable" {
+		t.Fatalf("Pick(canary, stable) is on %q, %v; want stable", got.Metadata["track"], err)
+	}
+
+	for _, tracks := range [][]string{{"canary"}, {"canary", "beta"}, {"", ""}} {
+		if got, err := p.Pick(tracks[0], tracks[1:]...); !errors.Is(err, placement.ErrNoTarget) || got.Name != "" {
+			t.Errorf("Pick(%q) = %q, %v; want ErrNoTarget", tracks, got.Name, err)
+		}
+	}
+}
+
+func TestAcquireFallback(t *testing.T) {
+	members := []proc.Member{billing("a", "stable", "a"), billing("b", "stable", "a")}
+	p := placement.New(func() []proc.Member { return members }, "billing", "a", placement.PowerOfTwo())
+
+	// A call that fell back counts against the node that took it.
+	first, done := acquire(t, p, "canary", "stable")
+	if got, err := p.Pick("stable"); err != nil || got.Name == first.Name {
+		t.Fatalf("Pick(stable) = %q, %v; want the other of %q", got.Name, err, first.Name)
+	}
+	done()
+	if got, done, err := p.Acquire("canary", "beta"); !errors.Is(err, placement.ErrNoTarget) || done != nil || got.Name != "" {
+		t.Fatalf("no track: got %q, done nil = %t, err = %v; want no target", got.Name, done == nil, err)
+	}
+}
+
 func TestMembershipChanges(t *testing.T) {
 	local := billing("local", "canary", "a")
 	remote := billing("remote", "canary", "b")
@@ -134,9 +190,9 @@ func TestMembershipChanges(t *testing.T) {
 	check(restarted)
 }
 
-func acquire(t *testing.T, p *placement.Picker, track string) (proc.Member, func()) {
+func acquire(t *testing.T, p *placement.Picker, track string, fallbacks ...string) (proc.Member, func()) {
 	t.Helper()
-	got, done, err := p.Acquire(track)
+	got, done, err := p.Acquire(track, fallbacks...)
 	if err != nil || done == nil {
 		t.Fatalf("Acquire(%q): err = %v, done nil = %t", track, err, done == nil)
 	}

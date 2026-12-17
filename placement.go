@@ -9,7 +9,8 @@ import (
 	"braid.services/proc"
 )
 
-// ErrNoTarget means no eligible member matches the service and track.
+// ErrNoTarget means no eligible member matches the service and any of the
+// tracks asked for.
 var ErrNoTarget = errors.New("placement: no eligible target")
 
 // A Policy chooses among eligible members. Its zero value is [RoundRobin].
@@ -52,16 +53,21 @@ func New(members func() []proc.Member, service, localZone string, policies ...Po
 	return p
 }
 
-// Pick chooses an eligible local member, or any eligible member if none are
-// local. It returns [ErrNoTarget] rather than changing tracks. With [PowerOfTwo],
-// Pick observes outstanding calls but does not add one. Use [Picker.Acquire]
-// for calls whose duration should count towards load.
+// Pick chooses an eligible member on track: a local one, or any eligible one
+// if none are local. If track has no eligible member, Pick tries each of
+// fallbacks in order, all on the same snapshot. It returns [ErrNoTarget] if
+// none of them has one, so without fallbacks it never changes tracks. Any
+// eligible member on an earlier track wins over a local one on a later track.
+// The returned member's "track" says which was chosen.
+//
+// With [PowerOfTwo], Pick observes outstanding calls but does not add one.
+// Use [Picker.Acquire] for calls whose duration should count towards load.
 //
 // A member's "service" and "track" must match the nonempty service and track
 // exactly. If set, "ready" must be "true" and "draining" must be "false".
 // The returned member's metadata is shared and must not be modified.
-func (p *Picker) Pick(track string) (proc.Member, error) {
-	target, _, err := p.pick(track, false)
+func (p *Picker) Pick(track string, fallbacks ...string) (proc.Member, error) {
+	target, _, err := p.pick(track, fallbacks, false)
 	return target, err
 }
 
@@ -70,12 +76,12 @@ func (p *Picker) Pick(track string) (proc.Member, error) {
 // On success, defer done() even if the call may fail or be canceled. Calling
 // done more than once has no effect. With [RoundRobin], done is a no-op.
 // On error, done is nil.
-func (p *Picker) Acquire(track string) (target proc.Member, done func(), err error) {
-	return p.pick(track, true)
+func (p *Picker) Acquire(track string, fallbacks ...string) (target proc.Member, done func(), err error) {
+	return p.pick(track, fallbacks, true)
 }
 
-func (p *Picker) pick(track string, reserve bool) (proc.Member, func(), error) {
-	targets := p.targets(track)
+func (p *Picker) pick(track string, fallbacks []string, reserve bool) (proc.Member, func(), error) {
+	targets, track := p.targets(track, fallbacks)
 	if len(targets) == 0 {
 		return proc.Member{}, nil, ErrNoTarget
 	}
@@ -97,13 +103,32 @@ func (p *Picker) pick(track string, reserve bool) (proc.Member, func(), error) {
 	return target, sync.OnceFunc(func() { p.release(id) }), nil
 }
 
-func (p *Picker) targets(track string) []proc.Member {
-	if p.members == nil || p.service == "" || track == "" {
+// targets returns the members to choose among and their track: the first of
+// track and fallbacks with an eligible member in one snapshot.
+func (p *Picker) targets(track string, fallbacks []string) ([]proc.Member, string) {
+	if p.members == nil || p.service == "" || track == "" && len(fallbacks) == 0 {
+		return nil, ""
+	}
+	members := p.members()
+	if targets := p.eligible(members, track); len(targets) > 0 {
+		return targets, track
+	}
+	for _, track := range fallbacks {
+		if targets := p.eligible(members, track); len(targets) > 0 {
+			return targets, track
+		}
+	}
+	return nil, ""
+}
+
+// eligible returns the members on track that may take work: the local ones
+// if there are any, else all of them. An empty track has none.
+func (p *Picker) eligible(members []proc.Member, track string) []proc.Member {
+	if track == "" {
 		return nil
 	}
-
-	var local, fallback []proc.Member
-	for _, m := range p.members() {
+	var local, remote []proc.Member
+	for _, m := range members {
 		labels := m.Metadata
 		if m.Name == "" || labels["service"] != p.service || labels["track"] != track {
 			continue
@@ -117,14 +142,14 @@ func (p *Picker) targets(track string) []proc.Member {
 		if p.localZone != "" && labels["zone"] == p.localZone {
 			local = append(local, m)
 		} else {
-			fallback = append(fallback, m)
+			remote = append(remote, m)
 		}
 	}
 
 	if len(local) > 0 {
 		return local
 	}
-	return fallback
+	return remote
 }
 
 func nodeID(m proc.Member) proc.NodeID {

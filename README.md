@@ -3,7 +3,8 @@
 Pick a node for a stateless service from a [proc](https://braid.services/proc)
 node's local membership view. **Track is a requirement. Zone is a preference.**
 If the only canary is in another zone, it wins over a local stable node.
-If there is no eligible canary, the caller gets `placement.ErrNoTarget`.
+If there is no eligible canary, the caller gets `placement.ErrNoTarget`,
+unless it names [tracks to fall back to](#falling-back-to-another-track).
 
 ```go
 // Create once and share across requests. Pass the method, not a saved snapshot.
@@ -19,6 +20,26 @@ payments := proc.Named[*pb.Payment](target.Name, "payments")
 
 [Run the examples](example_test.go) with `go test -run '^Example' -v`.
 They use in-memory snapshots; no cluster, etcd or flag server is required.
+
+## Falling back to another track
+
+A canary that crashes or drains leaves its customers with `ErrNoTarget`
+until someone moves them. To serve them from stable meanwhile, name it after
+the track:
+
+```go
+target, err := billing.Pick(track, "stable")
+```
+
+`Pick` and `Acquire` take any number of fallbacks and try them in order on
+one snapshot. They use the first track with an eligible member. A remote
+canary still wins over a local stable node. `ErrNoTarget` means no listed
+track has one. Empty names match nothing.
+
+`target.Metadata["track"]` says which track was chosen. Count the picks
+that fell back: a wrong `track` label looks the same as a missing canary.
+Fall back only if both releases can serve the request. Calls that fall
+back share the rotation and the load counts of the track that takes them.
 
 ## Balancing calls
 
@@ -66,6 +87,7 @@ service=billing  track=canary  zone=eu-west-1b  version=2.1.0
 
 1. Only named members whose `service` and `track` match exactly are candidates.
    Both labels and both inputs must be nonempty. There is no default track.
+   Fallback tracks are tried in order, each by these same rules.
    `version` is informational; placement does not check compatibility or
    distinguish builds advertised on the same track.
 2. Publish `ready=false` during startup, then `ready=true` when the service
@@ -94,6 +116,9 @@ handles proc errors.
   per call. For example, evaluate a rollout flag with a stable customer or
   tenant ID as its subject, then pass the resulting `"stable"` or `"canary"`
   to `Pick` or `Acquire`. Placement does not assign cohorts or promote releases.
+- Add `"stable"` as a fallback if a failed canary should cost its customers
+  nothing. Leave it out if they must not reach stable, for example after a
+  one-way data migration.
 - Give stable and canary distinct node names. `proc.Named` addresses a name,
   not a particular incarnation. A newer incarnation with the same name fences
   the older one. Only mix compatible proc wire and application versions.

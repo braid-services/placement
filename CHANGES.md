@@ -1,5 +1,15 @@
 # Changes
 
+## Unreleased
+
+### Added
+
+- `Pick` and `Acquire` take fallback tracks after the track: `Pick("canary",
+  "stable")` chooses a stable replica while no canary is eligible. The
+  returned member's `track` label says which was chosen. Calls with one
+  track build and behave as before. A method value or an interface that
+  spells out the old signatures needs the new parameter.
+
 ## v0.6.0 (2026-12-16)
 
 First release. Pick a replica of a stateless service from the node's local

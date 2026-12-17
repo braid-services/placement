@@ -32,6 +32,28 @@ func Example() {
 	// canary billing-b
 }
 
+// A customer on the canary track is served by stable while no canary can
+// take work.
+func ExamplePicker_Pick_fallback() {
+	members := []proc.Member{
+		{Name: "billing-a", Metadata: map[string]string{"service": "billing", "track": "stable"}},
+		{Name: "billing-b", Metadata: map[string]string{"service": "billing", "track": "canary"}},
+	}
+	picker := placement.New(func() []proc.Member { return members }, "billing", "")
+
+	for _, draining := range []string{"false", "true"} {
+		members[1].Metadata["draining"] = draining
+		target, err := picker.Pick("canary", "stable")
+		if err != nil {
+			panic(err)
+		}
+		fmt.Println(target.Name, "on", target.Metadata["track"])
+	}
+	// Output:
+	// billing-b on canary
+	// billing-a on stable
+}
+
 func ExamplePicker_Acquire() {
 	labels := map[string]string{"service": "billing", "track": "stable"}
 	members := []proc.Member{

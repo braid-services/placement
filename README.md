@@ -1,45 +1,105 @@
-# braid.services/placement
+<p align="center"><img src="https://raw.githubusercontent.com/braid-services/.github/main/braid.svg" alt="" width="100%"></p>
 
-Pick a node for a stateless service from a [proc](https://braid.services/proc)
-node's local membership view. **Track is a requirement. Zone is a preference.**
-If the only canary is in another zone, it wins over a local stable node.
-If there is no eligible canary, the caller gets `placement.ErrNoTarget`,
-unless it names [tracks to fall back to](#falling-back-to-another-track).
+# placement
+
+Choosing a replica for [braid.services/proc](https://github.com/braid-services/proc):
+a picker reads a node's members, keeps those that publish the service and
+the track asked for, prefers the caller's zone, and balances calls among
+the rest. **Track is a requirement, zone a preference**: if the only
+canary is in another zone, it wins over a local stable node. With no
+eligible member, the caller gets `placement.ErrNoTarget`.
+
+```sh
+go get braid.services/placement
+```
+
+Go 1.27.1 or later, as for proc.
+
+**Pre-1.0.** Until 1.0 a minor release may change the API and the labels;
+[CHANGES.md](CHANGES.md) says what changed and how to move.
+
+## Example
+
+Three billing replicas, two stable and one canary, and a caller in zone
+`eu-west-1a` that picks one for each request:
 
 ```go
-// Create once and share across requests. Pass the method, not a saved snapshot.
-billing := placement.New(node.Members, "billing", "eu-west-1a")
+package main
 
-// Once per order, after choosing a track for this customer:
-target, err := billing.Pick(track)
-if err != nil {
-    return err
+import (
+	"fmt"
+	"log"
+
+	"braid.services/placement"
+	"braid.services/proc"
+)
+
+func main() {
+	// In a program, pass node.Members: each node publishes its labels in its
+	// membership metadata.
+	members := func() []proc.Member {
+		return []proc.Member{
+			{Name: "billing-1", Metadata: map[string]string{"service": "billing", "track": "stable", "zone": "eu-west-1a"}},
+			{Name: "billing-2", Metadata: map[string]string{"service": "billing", "track": "stable", "zone": "eu-west-1b"}},
+			{Name: "billing-3", Metadata: map[string]string{"service": "billing", "track": "canary", "zone": "eu-west-1b"}},
+		}
+	}
+
+	// A caller in zone eu-west-1a picks a billing node for each request.
+	billing := placement.New(members, "billing", "eu-west-1a")
+	for _, track := range []string{"stable", "canary"} {
+		target, err := billing.Pick(track)
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println(track, target.Name)
+	}
+	_, err := billing.Pick("beta")
+	fmt.Println("beta:", err)
 }
-payments := proc.Named[*pb.Payment](target.Name, "payments")
 ```
 
-[Run the examples](example_test.go) with `go test -run '^Example' -v`.
-They use in-memory snapshots; no cluster, etcd or flag server is required.
+It prints `stable billing-1`, `canary billing-3` and
+`beta: placement: no eligible target`. A stable pick stays in the caller's
+zone, while the canary is in another and wins all the same. The program
+then calls the member it picked by its name:
+`proc.Named[*pb.Payment](target.Name, "payments")`. Create a picker
+once and share it across requests, and pass the method `node.Members`,
+not a snapshot of it.
 
-## Falling back to another track
+## Labels
 
-A canary that crashes or drains leaves its customers with `ErrNoTarget`
-until someone moves them. To serve them from stable meanwhile, name it after
-the track:
+Each node publishes string labels in `proc.Member.Metadata`, for example:
 
-```go
-target, err := billing.Pick(track, "stable")
+```text
+service=billing  track=canary  zone=eu-west-1b  version=2.1.0
 ```
 
-`Pick` and `Acquire` take any number of fallbacks and try them in order on
-one snapshot. They use the first track with an eligible member. A remote
-canary still wins over a local stable node. `ErrNoTarget` means no listed
-track has one. Empty names match nothing.
+1. Only named members whose `service` and `track` match exactly are candidates.
+   Both labels and both inputs must be nonempty. There is no default track.
+   Fallback tracks are tried in order, each by these same rules.
+   `version` is informational; placement does not check compatibility or
+   distinguish builds advertised on the same track.
+2. Publish `ready=false` during startup, then `ready=true` when the service
+   can accept work. Publish `draining=true` to stop new picks. Both labels
+   are optional. If present, only `ready=true` and `draining=false` permit
+   traffic. Malformed values exclude the member.
+3. Prefer eligible members whose `zone` matches the caller's nonempty zone.
+   Otherwise use **all** eligible members, including those with no zone.
+   An empty caller zone disables the preference.
+4. Apply the balancing policy within that set. Even a busy local canary
+   wins over an idle remote canary or a local stable node.
 
-`target.Metadata["track"]` says which track was chosen. Count the picks
-that fell back: a wrong `track` label looks the same as a missing canary.
-Fall back only if both releases can serve the request. Calls that fall
-back share the rotation and the load counts of the track that takes them.
+For a nonempty service and track the picker scans one snapshot per call,
+or one per change [when cached](#caching-the-members).
+It starts no watch, makes no network calls and does not probe or retry.
+A custom source must support concurrent calls and return consistently ordered,
+read-only snapshots with one member per node name. Do not edit the returned
+member's metadata: proc shares those maps.
+
+Without configured membership, `node.Members()` is empty. A snapshot can
+be stale; selection guarantees neither readiness nor delivery. The caller
+handles proc errors.
 
 ## Balancing calls
 
@@ -77,7 +137,31 @@ neither server health nor other clients' traffic. A replica that fails fast
 can look idle. If membership omits incarnations, a replacement with the same
 name inherits the old count until those calls finish.
 
+## Falling back to another track
+
+Not in a release yet: see [CHANGES.md](CHANGES.md).
+
+A canary that crashes or drains leaves its customers with `ErrNoTarget`
+until someone moves them. To serve them from stable meanwhile, name it after
+the track:
+
+```go
+target, err := billing.Pick(track, "stable")
+```
+
+`Pick` and `Acquire` take any number of fallbacks and try them in order on
+one snapshot. They use the first track with an eligible member. A remote
+canary still wins over a local stable node. `ErrNoTarget` means no listed
+track has one. Empty names match nothing.
+
+`target.Metadata["track"]` says which track was chosen. Count the picks
+that fell back: a wrong `track` label looks the same as a missing canary.
+Fall back only if both releases can serve the request. Calls that fall
+back share the rotation and the load counts of the track that takes them.
+
 ## Caching the members
+
+Not in a release yet: see [CHANGES.md](CHANGES.md).
 
 Each pick reads `node.Members()` and filters it, so its cost grows with the
 cluster. To scan once per membership change instead, count the changes with
@@ -119,40 +203,6 @@ wait on each other.
 A source other than a node must run `changes.Hooks().OnMemberUp` after each
 change to what it returns. Otherwise its cached pickers keep the old members.
 
-## Membership contract
-
-Publish string labels in `proc.Member.Metadata`, for example:
-
-```text
-service=billing  track=canary  zone=eu-west-1b  version=2.1.0
-```
-
-1. Only named members whose `service` and `track` match exactly are candidates.
-   Both labels and both inputs must be nonempty. There is no default track.
-   Fallback tracks are tried in order, each by these same rules.
-   `version` is informational; placement does not check compatibility or
-   distinguish builds advertised on the same track.
-2. Publish `ready=false` during startup, then `ready=true` when the service
-   can accept work. Publish `draining=true` to stop new picks. Both labels
-   are optional. If present, only `ready=true` and `draining=false` permit
-   traffic. Malformed values exclude the member.
-3. Prefer eligible members whose `zone` matches the caller's nonempty zone.
-   Otherwise use **all** eligible members, including those with no zone.
-   An empty caller zone disables the preference.
-4. Apply the balancing policy within that set. Even a busy local canary
-   wins over an idle remote canary or a local stable node.
-
-For a nonempty service and track the picker scans one snapshot per call,
-or one per change [when cached](#caching-the-members).
-It starts no watch, makes no network calls and does not probe or retry.
-A custom source must support concurrent calls and return consistently ordered,
-read-only snapshots with one member per node name. Do not edit the returned
-member's metadata: proc shares those maps.
-
-Without configured membership, `node.Members()` is empty. A snapshot can
-be stale; selection guarantees neither readiness nor delivery. The caller
-handles proc errors.
-
 ## Rolling out a canary
 
 - Choose a track once per operation, not a node or a fresh random percentage
@@ -169,6 +219,25 @@ handles proc errors.
   drain in-flight work, call `node.Stop`, then withdraw the registration.
   Withdrawing first can cut links. A draining label alone cannot prevent
   work from stale clients; enforce admission at the service too.
+
+## How it is checked
+
+The tests build member snapshots in memory and check each rule above:
+the track required and the zone preferred, `ready` and `draining`,
+fallbacks, round-robin's rotation, and that `PowerOfTwo`, over every draw
+of two distinct replicas, takes the less loaded. Picks and
+acquires run concurrently under the race detector, and a cached picker
+is checked against a membership that changes while it scans. The
+[examples](example_test.go) run with `go test -run '^Example' -v`, with no
+cluster, etcd or flag server.
+
+## Documentation
+
+- The guide on braid.services:
+  [choosing a replica](https://braid.services/docs/placement).
+- [pkg.go.dev/braid.services/placement](https://pkg.go.dev/braid.services/placement):
+  the API, each identifier with its contract, and runnable examples.
+- [CHANGES.md](CHANGES.md): what changed, release by release.
 
 ## License
 

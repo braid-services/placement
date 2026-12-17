@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math/rand/v2"
 	"sync"
+	"sync/atomic"
 
 	"braid.services/proc"
 )
@@ -26,26 +27,102 @@ func RoundRobin() Policy { return Policy{} }
 // A sole eligible member is always chosen.
 func PowerOfTwo() Policy { return Policy{powerOfTwo: true} }
 
+func (pol Policy) apply(p *Picker) { p.powerOfTwo = pol.powerOfTwo }
+
+// An Option configures a picker made by [New]: a [Policy] or [Cached].
+type Option interface{ apply(*Picker) }
+
+// Changes counts the changes to a node's members, so that pickers made with
+// [Cached] scan the members once per change. Give [Changes.Hooks] to the
+// node. The zero value is ready to use. A Changes must not be copied.
+type Changes struct {
+	n      atomic.Uint64
+	hooked atomic.Bool
+}
+
+// Hooks returns the hooks that count the node's member changes, for
+// [proc.Config].Hooks. proc runs them once [proc.Node.Members] shows the
+// change. A source other than a node runs either hook itself, after each
+// change to what it returns.
+func (c *Changes) Hooks() proc.Hooks {
+	c.hooked.Store(true)
+	changed := func(proc.Member) { c.n.Add(1) }
+	return proc.Hooks{OnMemberUp: changed, OnMemberDown: changed}
+}
+
+type cached struct{ changes *Changes }
+
+func (c cached) apply(p *Picker) { p.changes = c.changes }
+
+// Cached has a picker keep the eligible members of each track and read the
+// members again only once changes has counted a change. A pick then costs
+// the same whatever the size of the cluster. changes must count the changes
+// of the picker's own source: [New] panics if its [Changes.Hooks] were never
+// asked for, since such a picker would never see a change. A nil changes
+// caches nothing.
+func Cached(changes *Changes) Option { return cached{changes} }
+
 // A Picker routes one service from one caller zone. A Picker is safe for
 // concurrent use and must not be copied.
 type Picker struct {
-	members   func() []proc.Member
-	service   string
-	localZone string
+	members    func() []proc.Member
+	service    string
+	localZone  string
+	powerOfTwo bool
+	changes    *Changes // nil: scan the members in every pick
+
+	scanning sync.Mutex // one scan per change
+	scanned  atomic.Pointer[scan]
 
 	mu       sync.Mutex
 	next     map[string]int      // round-robin position per track
 	inFlight map[proc.NodeID]int // outstanding calls for PowerOfTwo
 }
 
+// scan is the tracks of the service with a member to choose, as of change
+// number at.
+type scan struct {
+	at     uint64
+	tracks []group
+}
+
+// group is the members of one track that may take work.
+type group struct {
+	track         string
+	local, remote []proc.Member
+}
+
+// on returns the members to choose among on track: the local ones if there
+// are any, else all of them. A service's tracks are few, so a search through
+// them beats a map.
+func on(tracks []group, track string) []proc.Member {
+	for i := range tracks {
+		if tracks[i].track != track {
+			continue
+		}
+		if len(tracks[i].local) > 0 {
+			return tracks[i].local
+		}
+		return tracks[i].remote
+	}
+	return nil
+}
+
 // New returns a picker for service. An empty localZone disables zone preference.
 // The last policy supplied wins. The default is [RoundRobin].
-// Each selection calls members (normally [proc.Node.Members]) for a local snapshot.
+// Each selection calls members (normally [proc.Node.Members]) for a local
+// snapshot, or with [Cached] the first selection after each change does.
 // It must be safe to call concurrently and return one member per node name
 // in consistent order.
-func New(members func() []proc.Member, service, localZone string, policies ...Policy) *Picker {
+func New(members func() []proc.Member, service, localZone string, options ...Option) *Picker {
 	p := &Picker{members: members, service: service, localZone: localZone}
-	if len(policies) > 0 && policies[len(policies)-1].powerOfTwo {
+	for _, o := range options {
+		o.apply(p)
+	}
+	if p.changes != nil && !p.changes.hooked.Load() {
+		panic("placement: Cached with a Changes whose Hooks no node was given")
+	}
+	if p.powerOfTwo {
 		p.inFlight = make(map[proc.NodeID]int)
 	} else {
 		p.next = make(map[string]int)
@@ -109,28 +186,59 @@ func (p *Picker) targets(track string, fallbacks []string) ([]proc.Member, strin
 	if p.members == nil || p.service == "" || track == "" && len(fallbacks) == 0 {
 		return nil, ""
 	}
-	members := p.members()
-	if targets := p.eligible(members, track); len(targets) > 0 {
+	var tracks []group
+	if p.changes == nil {
+		// Only the tracks asked for, on the stack if there are few.
+		var few [2]group
+		tracks = append(few[:0], group{track: track})
+		for _, track := range fallbacks {
+			tracks = append(tracks, group{track: track})
+		}
+		tracks = p.scan(tracks, false)
+	} else {
+		tracks = p.cached()
+	}
+	if targets := on(tracks, track); len(targets) > 0 {
 		return targets, track
 	}
 	for _, track := range fallbacks {
-		if targets := p.eligible(members, track); len(targets) > 0 {
+		if targets := on(tracks, track); len(targets) > 0 {
 			return targets, track
 		}
 	}
 	return nil, ""
 }
 
-// eligible returns the members on track that may take work: the local ones
-// if there are any, else all of them. An empty track has none.
-func (p *Picker) eligible(members []proc.Member, track string) []proc.Member {
-	if track == "" {
-		return nil
+// cached returns the last scan, or a new one if the members have changed
+// since. Its slices are shared between picks and never modified.
+func (p *Picker) cached() []group {
+	if s := p.scanned.Load(); s != nil && s.at == p.changes.n.Load() {
+		return s.tracks
 	}
-	var local, remote []proc.Member
-	for _, m := range members {
+	p.scanning.Lock()
+	defer p.scanning.Unlock()
+	// Count before reading: a change that lands in between is scanned, then
+	// scanned again by the next pick, and never missed.
+	at := p.changes.n.Load()
+	if s := p.scanned.Load(); s != nil && s.at == at {
+		return s.tracks
+	}
+	s := &scan{at: at, tracks: p.scan(nil, true)}
+	p.scanned.Store(s)
+	return s.tracks
+}
+
+// scan reads the members and adds those that may take work for the service
+// to the group of their track. With every set it adds a group for each track
+// it meets, and otherwise leaves out the members of a track not in tracks.
+func (p *Picker) scan(tracks []group, every bool) []group {
+	for _, m := range p.members() {
 		labels := m.Metadata
-		if m.Name == "" || labels["service"] != p.service || labels["track"] != track {
+		if m.Name == "" || labels["service"] != p.service {
+			continue
+		}
+		track := labels["track"]
+		if track == "" {
 			continue
 		}
 		if ready, ok := labels["ready"]; ok && ready != "true" {
@@ -139,17 +247,23 @@ func (p *Picker) eligible(members []proc.Member, track string) []proc.Member {
 		if draining, ok := labels["draining"]; ok && draining != "false" {
 			continue
 		}
+		i := 0
+		for i < len(tracks) && tracks[i].track != track {
+			i++
+		}
+		if i == len(tracks) {
+			if !every {
+				continue
+			}
+			tracks = append(tracks, group{track: track})
+		}
 		if p.localZone != "" && labels["zone"] == p.localZone {
-			local = append(local, m)
+			tracks[i].local = append(tracks[i].local, m)
 		} else {
-			remote = append(remote, m)
+			tracks[i].remote = append(tracks[i].remote, m)
 		}
 	}
-
-	if len(local) > 0 {
-		return local
-	}
-	return remote
+	return tracks
 }
 
 func nodeID(m proc.Member) proc.NodeID {

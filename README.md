@@ -77,6 +77,48 @@ neither server health nor other clients' traffic. A replica that fails fast
 can look idle. If membership omits incarnations, a replacement with the same
 name inherits the old count until those calls finish.
 
+## Caching the members
+
+Each pick reads `node.Members()` and filters it, so its cost grows with the
+cluster. To scan once per membership change instead, count the changes with
+the node's hooks and pass the count to the picker:
+
+```go
+var changes placement.Changes
+node, err := proc.NewNode(proc.Config{
+    Name:       "checkout",
+    Membership: cluster,
+    Hooks:      []proc.Hooks{changes.Hooks()},
+})
+if err != nil {
+    return err
+}
+billing := placement.New(node.Members, "billing", "eu-west-1a", placement.Cached(&changes))
+```
+
+One `Changes` serves every picker on the node. proc runs the hooks once
+`Members` shows a change, so the next pick sees it, as an uncached pick
+would. A label that changes counts too. `New` panics if `Changes.Hooks` was
+never called: that picker would keep its first scan forever.
+
+Round-robin `Acquire` on an Apple M3 Max, a quarter of the nodes running
+the service:
+
+| Nodes | Scanned | Cached |
+|---|---|---|
+| 5 | 0.39 µs, 8 allocations | 23 ns, none |
+| 20 | 1.4 µs, 13 allocations | 24 ns, none |
+| 100 | 8.2 µs, 20 allocations | 24 ns, none |
+| 500 | 50 µs, 26 allocations | 23 ns, none |
+
+With `PowerOfTwo` a cached `Acquire` takes 100 to 130 ns and three
+allocations, for `done`. Run `go test -bench Acquire` for your machine.
+Picks still share one lock per picker, so many goroutines picking at once
+wait on each other.
+
+A source other than a node must run `changes.Hooks().OnMemberUp` after each
+change to what it returns. Otherwise its cached pickers keep the old members.
+
 ## Membership contract
 
 Publish string labels in `proc.Member.Metadata`, for example:
@@ -100,7 +142,8 @@ service=billing  track=canary  zone=eu-west-1b  version=2.1.0
 4. Apply the balancing policy within that set. Even a busy local canary
    wins over an idle remote canary or a local stable node.
 
-For a nonempty service and track the picker scans one snapshot per call.
+For a nonempty service and track the picker scans one snapshot per call,
+or one per change [when cached](#caching-the-members).
 It starts no watch, makes no network calls and does not probe or retry.
 A custom source must support concurrent calls and return consistently ordered,
 read-only snapshots with one member per node name. Do not edit the returned

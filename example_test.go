@@ -1,6 +1,7 @@
 package placement_test
 
 import (
+	"context"
 	"fmt"
 
 	"braid.services/placement"
@@ -52,6 +53,28 @@ func ExamplePicker_Pick_fallback() {
 	// Output:
 	// billing-b on canary
 	// billing-a on stable
+}
+
+// The node counts its member changes, and the picker scans the members only
+// after one.
+func ExampleCached() {
+	var changes placement.Changes
+	node, err := proc.NewNode(proc.Config{
+		Name:  "checkout",
+		Hooks: []proc.Hooks{changes.Hooks()},
+	})
+	if err != nil {
+		panic(err)
+	}
+	defer func() { _ = node.Stop(context.Background()) }()
+
+	billing := placement.New(node.Members, "billing", "eu-west-1a", placement.Cached(&changes))
+
+	// This node has no Membership, so it lists no members.
+	_, err = billing.Pick("stable")
+	fmt.Println(err)
+	// Output:
+	// placement: no eligible target
 }
 
 func ExamplePicker_Acquire() {

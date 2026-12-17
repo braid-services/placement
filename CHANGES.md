@@ -9,6 +9,17 @@
   returned member's `track` label says which was chosen. Calls with one
   track build and behave as before. A method value or an interface that
   spells out the old signatures needs the new parameter.
+- `Cached` has a picker scan the members once per membership change rather
+  than once per pick. Give `Changes.Hooks` to the node's `Config` and pass
+  `placement.Cached(&changes)` to `New`. A round-robin pick then takes about
+  24 ns and allocates nothing, whatever the size of the cluster.
+
+### Changed
+
+- `New` takes `...Option` where it took `...Policy`. A `Policy` is an
+  `Option`, so `New(members, service, zone, placement.PowerOfTwo())` builds
+  as before. A `[]placement.Policy` spread into `New` must become a
+  `[]placement.Option`.
 
 ## v0.6.0 (2026-12-16)
 

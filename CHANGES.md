@@ -1,6 +1,17 @@
 # Changes
 
-## Unreleased
+## v0.7.0 (2026-12-21)
+
+Calls that pass a single track still work. Check method signatures and
+slices of policies before upgrading.
+
+Requires Go 1.27.5 and [proc v0.7.0](https://github.com/braid-services/proc/releases/tag/v0.7.0).
+`Receive` now reports an exit before queued mail. To finish queued work,
+ask the process to stop with a message rather than calling `Exit`.
+
+```sh
+go get braid.services/placement@v0.7.0
+```
 
 ### Added
 

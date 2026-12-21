@@ -1,8 +1,8 @@
 module braid.services/placement
 
-go 1.27.1
+go 1.27.5
 
-require braid.services/proc v0.6.0
+require braid.services/proc v0.7.0
 
 require (
 	golang.org/x/net v0.57.0 // indirect

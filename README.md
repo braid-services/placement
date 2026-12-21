@@ -16,7 +16,7 @@ eligible member, the caller gets `placement.ErrNoTarget`.
 go get braid.services/placement
 ```
 
-Go 1.27.1 or later, as for proc.
+Go 1.27.5 or later.
 
 **Pre-1.0.** Until 1.0 a minor release may change the API and the labels;
 [CHANGES.md](CHANGES.md) says what changed and how to move.

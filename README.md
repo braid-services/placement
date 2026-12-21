@@ -142,8 +142,6 @@ name inherits the old count until those calls finish.
 
 ## Falling back to another track
 
-Not in a release yet: see [CHANGES.md](CHANGES.md).
-
 A canary that crashes or drains leaves its customers with `ErrNoTarget`
 until someone moves them. To serve them from stable meanwhile, name it after
 the track:
@@ -163,8 +161,6 @@ Fall back only if both releases can serve the request. Calls that fall
 back share the rotation and the load counts of the track that takes them.
 
 ## Caching the members
-
-Not in a release yet: see [CHANGES.md](CHANGES.md).
 
 Each pick reads `node.Members()` and filters it, so its cost grows with the
 cluster. To scan once per membership change instead, count the changes with
